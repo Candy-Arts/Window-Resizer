@@ -1,64 +1,7 @@
-"""
-Copyright (C) 2026  Candy Arts - https://candy-arts.com
-
-This program is free software: you can redistribute it and/or modify
-it under the terms of the GNU General Public License as published by
-the Free Software Foundation, either version 3 of the License, or
-(at your option) any later version.
-
-This program is distributed in the hope that it will be useful,
-but WITHOUT ANY WARRANTY; without even the implied warranty of
-MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-GNU General Public License for more details.
-
-You should have received a copy of the GNU General Public License
-along with this program.  If not, see <http://www.gnu.org/licenses/>.
-"""
-
-"""
-Window Resizer
---------------
-Adds an N-panel tab listing every Blender window with a monitor, a width and a
-height, and a "Set" button.
-
-Pressing "Set" runs four steps:
-
-  1. drag the window so its CENTER lands on a corner of the target monitor,
-     which leaves it overlapping two or more monitors
-  2. wait for the window manager to finish the move
-  3. resize it
-  4. drag it to the top-left corner of the target monitor
-
-Steps 1 and 4 are performed by synthesizing a titlebar drag with XTest, which
-the window manager treats as a user-initiated interactive move and therefore
-does not clamp to a single monitor. Step 3 is an ordinary resize request, which
-the window manager measures against every monitor the window is currently on -
-hence step 1.
-
-Layouts (a monitor + size + include flag for every window) can be saved under a
-name to a JSON file in Blender's config directory, so they survive restarts.
-One layout can be marked as the startup layout; it is applied automatically a
-moment after Blender finishes launching.
-
-Blender windows are matched to X11 windows by geometry, which means the match
-has to be made before anything moves: Blender only refreshes the size and
-position of its own windows when its event loop runs, and that is blocked for
-the whole of a Set. The mapping is therefore resolved once per run and the
-resulting window ids are passed down.
-
-Each window can be placed at the top-left of its monitor, at an offset from
-that corner, or at an absolute desktop coordinate, which is what makes split
-screen layouts possible. The final placement is a measure-and-correct loop, so
-a window manager that snaps or resists at edges gets corrected rather than
-quietly leaving the window a few pixels out.
-
-X11 only (Xorg or XWayland). Pure ctypes, no external binaries.
-"""
-
 bl_info = {
     "name": "Window Resizer",
     "author": "-",
-    "version": (1, 0, 0),
+    "version": (1, 1, 0),
     "blender": (5, 2, 0),
     "location": "View3D > Sidebar (N) > Windows",
     "description": "Set the monitor, pixel size and position of each Blender "
@@ -81,20 +24,20 @@ import bpy
 from bpy.app.handlers import persistent
 
 
-# ---------------------------------------------------------------- tunables
 RESTORE_POINTER = True
 DRAG_STEPS = 14
 STEP_DELAY = 0.012
-EDGE_MARGIN = 40            # keep the grab point away from the frame edge
-SETTLE_TIMEOUT = 1.2        # max wait for the WM to finish a step
+EDGE_MARGIN = 40
+SETTLE_TIMEOUT = 1.2
 VERBOSE = True
 
-PLACE_ATTEMPTS = 4          # measure-and-correct passes for the final position
-POSITION_TOLERANCE = 1      # px; closer than this counts as placed
+PLACE_ATTEMPTS = 4
+POSITION_TOLERANCE = 1
 
-STARTUP_DELAY = 2.0         # seconds after launch before the startup layout runs
-STARTUP_POLL = 0.5          # gap between retries while the WM brings windows up
-STARTUP_RETRIES = 24        # ~12 s of patience before giving up
+STARTUP_DELAY = 2.0
+STARTUP_DELAY_MAX = 60.0
+STARTUP_POLL = 0.5
+STARTUP_RETRIES = 24
 PRESET_FILE = "layouts.json"
 
 
@@ -107,7 +50,6 @@ class X11Error(RuntimeError):
     pass
 
 
-# ---------------------------------------------------------------- structs
 class XWindowAttributes(Structure):
     _fields_ = [
         ("x", c_int), ("y", c_int),
@@ -168,7 +110,6 @@ class XRRMonitorInfo(Structure):
     ]
 
 
-# ---------------------------------------------------------------- libs
 _xlib = None
 _xtst = None
 _xrr = None
@@ -303,9 +244,6 @@ def _prop32(dpy, win, name):
 
 
 def _frame_extents(dpy, win):
-    """
-    (left, right, top, bottom) of the VISIBLE decorations, per the WM.
-    """
     vals = _prop32(dpy, win, "_NET_FRAME_EXTENTS")
     if len(vals) >= 4:
         return tuple(int(v) for v in vals[:4])
@@ -313,16 +251,6 @@ def _frame_extents(dpy, win):
 
 
 def _invisible_border(dpy, root, win, info=None):
-    """
-    How far the frame window extends beyond the visible window.
-
-    Mutter and Muffin wrap each window in an invisible grab band, so the frame
-    window read from the X tree is bigger than anything on screen.
-    _NET_FRAME_EXTENTS reports only the decorations you can see, so the
-    difference between the two is the invisible part. Positioning the frame
-    origin on a monitor corner therefore lands the visible window inset from
-    it, down and to the right.
-    """
     if info is None:
         info = _window_info(dpy, root, win)
     vl, vr, vt, vb = _frame_extents(dpy, win)
@@ -338,16 +266,12 @@ def _state_names(dpy, win):
     return [_atom_name(dpy, a) for a in _prop32(dpy, win, "_NET_WM_STATE")]
 
 
-# ---------------------------------------------------------------- geometry
 def _root_size(dpy):
     s = _xlib.XDefaultScreen(dpy)
     return _xlib.XDisplayWidth(dpy, s), _xlib.XDisplayHeight(dpy, s)
 
 
 def _frame_window(dpy, root, win):
-    """
-    Walk up to the WM frame (the direct child of root).
-    """
     cur = win
     for _ in range(16):
         r, p = c_ulong(), c_ulong()
@@ -405,9 +329,6 @@ def _blender_toplevels(dpy, root):
 
 
 def _monitors(dpy, root):
-    """
-    [{name, x, y, w, h}] in xrandr order.
-    """
     if _xrr is not None:
         n = c_int()
         ptr = _xrr.XRRGetMonitors(dpy, root, 1, byref(n))
@@ -450,14 +371,6 @@ def _covered(mons, x, y, w, h):
 
 
 def _best_corner(mons, mon, fw, fh):
-    """
-    Corner of `mon` whose neighbourhood the window straddles most widely.
-
-    The window is centered on the corner, so it lands on every monitor touching
-    that point. The bottom-right corner is the natural choice, but a monitor on
-    the edge of the layout has corners with nothing beyond them, so all four
-    are scored and the one covering the most monitors wins.
-    """
     best = None
     for name, (cx, cy) in (
             ("bottom-right", (mon["x"] + mon["w"], mon["y"] + mon["h"])),
@@ -471,7 +384,6 @@ def _best_corner(mons, mon, fw, fh):
     return best[1], best[2], best[0]
 
 
-# ---------------------------------------------------------------- matching
 def _match_cost(bw, xw, root_h, conv):
     by = xw["cy"] if conv == "top" else root_h - xw["cy"] - xw["ch"]
     cost = (abs(xw["cw"] - bw.width) + abs(xw["ch"] - bw.height)) * 10
@@ -480,14 +392,6 @@ def _match_cost(bw, xw, root_h, conv):
 
 
 def _best_assignment(costs, nb, nx):
-    """
-    Cheapest one-to-one assignment of Blender rows to X11 columns.
-
-    Assigning greedily in row order is wrong: an early row can take a window
-    that a later row needed far more badly, and the later row has no way to
-    object. Only the total matters, so score whole assignments. Exhaustive
-    below eight windows, then a global cheapest-pair-first pass.
-    """
     if nb == 0 or nx == 0:
         return {}, 0
 
@@ -513,9 +417,6 @@ def _best_assignment(costs, nb, nx):
 
 
 def _match_windows(bwins, xwins, root_h):
-    """
-    Map Blender window index -> x11 window info.
-    """
     best = None
     for conv in ("top", "bottom"):
         costs = [[_match_cost(bw, xw, root_h, conv) for xw in xwins]
@@ -529,15 +430,6 @@ def _match_windows(bwins, xwins, root_h):
 
 
 def resolve_windows(context):
-    """
-    Blender window index -> X11 window id.
-
-    Call this ONCE, before anything is moved. The matching leans on the
-    geometry Blender reports for its own windows, and Blender only updates
-    that when its event loop runs - which it cannot do while a Set is in
-    progress. Re-matching between windows would therefore compare fresh X11
-    geometry against Blender's pre-move beliefs and hand back nonsense.
-    """
     wins = list(context.window_manager.windows)
     dpy = _open_display()
     try:
@@ -558,10 +450,9 @@ def resolve_windows(context):
         _xlib.XCloseDisplay(dpy)
 
 
-# ---------------------------------------------------------------- actions
 def _send_root_msg(dpy, root, win, msg, data):
     ev = XEvent()
-    ev.xclient.type = 33  # ClientMessage
+    ev.xclient.type = 33
     ev.xclient.serial = 0
     ev.xclient.send_event = 1
     ev.xclient.display = None
@@ -570,7 +461,7 @@ def _send_root_msg(dpy, root, win, msg, data):
     ev.xclient.format = 32
     for i in range(5):
         ev.xclient.data[i] = int(data[i]) if i < len(data) else 0
-    mask = (1 << 19) | (1 << 20)  # SubstructureNotify | SubstructureRedirect
+    mask = (1 << 19) | (1 << 20)
     _xlib.XSendEvent(dpy, root, 0, mask, byref(ev))
     _xlib.XSync(dpy, 0)
 
@@ -580,9 +471,6 @@ def _activate(dpy, root, win):
 
 
 def _unmaximize(dpy, root, win):
-    """
-    A maximized window's size belongs to the WM; every resize is discarded.
-    """
     horz = _atom(dpy, "_NET_WM_STATE_MAXIMIZED_HORZ")
     vert = _atom(dpy, "_NET_WM_STATE_MAXIMIZED_VERT")
     full = _atom(dpy, "_NET_WM_STATE_FULLSCREEN")
@@ -605,9 +493,6 @@ def _pointer(dpy, root):
 
 
 def _toplevel_under_pointer(dpy, root):
-    """
-    The direct child of root under the pointer, i.e. the frame it would hit.
-    """
     r, c = c_ulong(), c_ulong()
     rx, ry, wx, wy = c_int(), c_int(), c_int(), c_int()
     m = c_uint()
@@ -633,7 +518,6 @@ def _drag(dpy, screen, sx, sy, ex, ey):
     time.sleep(0.06)
     _button(dpy, True)
     time.sleep(0.10)
-    # exceed the WM's drag threshold before the real travel
     _motion(dpy, screen, sx + 8, sy + 8)
     time.sleep(0.03)
     for i in range(1, DRAG_STEPS + 1):
@@ -647,9 +531,6 @@ def _drag(dpy, screen, sx, sy, ex, ey):
 
 
 def _settled(dpy, root, win, timeout=SETTLE_TIMEOUT):
-    """
-    Wait until the geometry stops changing, then return it.
-    """
     deadline = time.time() + timeout
     last, stable = None, 0
     while time.time() < deadline:
@@ -666,9 +547,6 @@ def _settled(dpy, root, win, timeout=SETTLE_TIMEOUT):
 
 
 def _grab_offsets(info):
-    """
-    Where to press, relative to the frame origin, to grab the titlebar.
-    """
     top = max(0, info["cy"] - info["fy"])
     gx = max(12, info["fw"] // 2 - EDGE_MARGIN)
     undecorated = top < 6
@@ -677,9 +555,6 @@ def _grab_offsets(info):
 
 
 def _drag_frame_to(dpy, screen, root, win, tx, ty, root_w, root_h):
-    """
-    Drag the window so its frame's top-left corner lands on (tx, ty).
-    """
     info = _window_info(dpy, root, win)
     gx, gy, undecorated = _grab_offsets(info)
     sx, sy = info["fx"] + gx, info["fy"] + gy
@@ -689,9 +564,6 @@ def _drag_frame_to(dpy, screen, root, win, tx, ty, root_w, root_h):
     _log("  drag (%d,%d) -> (%d,%d)%s", sx, sy, ex, ey,
          "  [no titlebar: interactive move]" if undecorated else "")
 
-    # A synthetic press goes to whatever top-level sits under the pointer, not
-    # to the window we mean. If something else is stacked over the grab point,
-    # raise ours and look again before committing to the press.
     _motion(dpy, screen, sx, sy)
     time.sleep(0.04)
     hit = _toplevel_under_pointer(dpy, root)
@@ -726,11 +598,7 @@ def _drag_frame_to(dpy, screen, root, win, tx, ty, root_w, root_h):
         _drag(dpy, screen, sx, sy, ex, ey)
 
 
-# ---------------------------------------------------------------- the job
 def _visible_origin(dpy, root, win, info=None):
-    """
-    Top-left of the window as the user sees it, ignoring invisible borders.
-    """
     if info is None:
         info = _window_info(dpy, root, win)
     inv_l, _, inv_t, _ = _invisible_border(dpy, root, win, info)
@@ -738,15 +606,6 @@ def _visible_origin(dpy, root, win, info=None):
 
 
 def _place_visible_at(dpy, screen, root, win, vtx, vty, root_w, root_h):
-    """
-    Drag until the VISIBLE top-left corner sits on (vtx, vty).
-
-    A single drag was enough while the only target was a monitor corner, where
-    window managers snap in the direction you already wanted. An arbitrary
-    coordinate has no such help: edge resistance, snapping to other windows and
-    pointer clamping all leave a residual. So measure and correct, rather than
-    dragging once and hoping. Returns (info, (dx, dy)) with the leftover error.
-    """
     for n in range(PLACE_ATTEMPTS):
         info = _window_info(dpy, root, win)
         vx, vy = _visible_origin(dpy, root, win, info)
@@ -821,7 +680,6 @@ def set_window_size(context, index, mon_name, width, height, xid=None,
 
         old_pointer = _pointer(dpy, root)
         try:
-            # --- step 1: centre on a corner of the target monitor
             corner_name, (ccx, ccy), n_cover = _best_corner(
                 mons, mon, info["fw"], info["fh"])
             tx, ty = ccx - info["fw"] // 2, ccy - info["fh"] // 2
@@ -831,7 +689,6 @@ def set_window_size(context, index, mon_name, width, height, xid=None,
                  info["fw"], info["fh"], tx, ty)
             _drag_frame_to(dpy, screen, root, win, tx, ty, root_w, root_h)
 
-            # --- step 2: let the move register
             info = _settled(dpy, root, win)
             cover = _covered(mons, info["fx"], info["fy"], info["fw"], info["fh"])
             _log("step 2: frame at %d,%d %dx%d, on %s",
@@ -840,14 +697,12 @@ def set_window_size(context, index, mon_name, width, height, xid=None,
             if len(cover) < 2:
                 _log("  warning: only one monitor; the resize will be clamped")
 
-            # --- step 3: resize
             _log("step 3: resize client to %dx%d", width, height)
             _resize(dpy, win, width, height)
             info = _settled(dpy, root, win)
             _log("  client now %dx%d, frame %dx%d",
                  info["cw"], info["ch"], info["fw"], info["fh"])
 
-            # --- step 4: place the VISIBLE corner on the requested point
             _log("step 4: place visible top-left at %d,%d", vtx, vty)
             info, (dx, dy) = _place_visible_at(dpy, screen, root, win,
                                                vtx, vty, root_w, root_h)
@@ -873,12 +728,6 @@ def set_window_size(context, index, mon_name, width, height, xid=None,
 
 
 def probe_window(context, index):
-    """
-    Where a Blender window actually is right now, straight from X11.
-
-    Blender's own width/height exclude the frame and its x/y use a different
-    origin, so read the server instead of trusting the Python-side values.
-    """
     ids = resolve_windows(context)
     if index not in ids:
         raise X11Error("Could not match Blender window %d to an X11 window."
@@ -906,23 +755,11 @@ def list_monitors():
         _xlib.XCloseDisplay(dpy)
 
 
-# ---------------------------------------------------------------- storage
-#
-# Layouts live in a JSON file under Blender's CONFIG directory rather than in
-# AddonPreferences, so they work whether the file is installed as an add-on or
-# just run from the Text Editor, and so they do not depend on the user
-# remembering to save preferences.
-#
-#   {"startup": "Dual 4K",
-#    "layouts": {"Dual 4K": {"windows": [{"monitor": "DP-2",
-#                                         "width": 3840, "height": 2160,
-#                                         "use": true}, ...]}}}
-
 def _config_dir():
     d = ""
     try:
         d = bpy.utils.user_resource('CONFIG', path="window_resizer", create=True)
-    except TypeError:                       # older signature
+    except TypeError:
         base = bpy.utils.user_resource('CONFIG')
         d = os.path.join(base, "window_resizer") if base else ""
     if not d:
@@ -938,18 +775,14 @@ def _store_path():
     return os.path.join(_config_dir(), PRESET_FILE)
 
 
-# text cache keyed on mtime+size, so draw() can read the store every redraw
 _store_cache = {"stamp": None, "text": "{}"}
 
 
 def _blank_store():
-    return {"startup": "", "layouts": {}}
+    return {"startup": "", "startup_delay": STARTUP_DELAY, "layouts": {}}
 
 
 def _read_store():
-    """
-    Return a fresh, sanitised copy of the store. Never raises.
-    """
     path = _store_path()
     try:
         st = os.stat(path)
@@ -985,20 +818,40 @@ def _read_store():
     startup = data.get("startup")
     if isinstance(startup, str) and startup in out["layouts"]:
         out["startup"] = startup
+    delay = data.get("startup_delay")
+    if isinstance(delay, (int, float)) and not isinstance(delay, bool):
+        out["startup_delay"] = max(0.0, min(STARTUP_DELAY_MAX, float(delay)))
     return out
 
 
+def _startup_delay():
+    return _read_store()["startup_delay"]
+
+
+def _get_startup_delay(self):
+    return _startup_delay()
+
+
+def _set_startup_delay(self, value):
+    value = max(0.0, min(STARTUP_DELAY_MAX, float(value)))
+    store = _read_store()
+    if abs(store["startup_delay"] - value) < 1e-6:
+        return
+    store["startup_delay"] = value
+    try:
+        _write_store(store)
+    except OSError as e:
+        _log("cannot save the startup delay: %s", e)
+
+
 def _write_store(data):
-    """
-    Atomic write. Raises OSError on failure so callers can report it.
-    """
     path = _store_path()
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(data, fh, indent=2, sort_keys=True)
         fh.write("\n")
     os.replace(tmp, path)
-    _store_cache["stamp"] = None            # force a re-read
+    _store_cache["stamp"] = None
     _log("layouts saved to %s", path)
 
 
@@ -1017,12 +870,6 @@ def _slots_to_entries(wm):
 
 
 def _entries_to_slots(wm, entries):
-    """
-    Copy a saved layout into the live slots. Returns how many were filled.
-
-    Layouts written before positioning existed have no pos_* keys; they fall
-    back to the monitor corner, which is what they meant.
-    """
     slots = wm.window_resizer_slots
     n = 0
     for i, e in enumerate(entries):
@@ -1042,15 +889,13 @@ def _entries_to_slots(wm, entries):
             px = max(-32768, min(32767, int(e.get("pos_x", 0))))
             py = max(-32768, min(32767, int(e.get("pos_y", 0))))
         except (TypeError, ValueError):
-            continue                        # leave this slot as it was
+            continue
         slot.monitor, slot.width, slot.height, slot.use = mon, w, h, use
         slot.pos_mode, slot.pos_x, slot.pos_y = mode, px, py
         n += 1
     return n
 
 
-# Blender does not copy the strings returned by a dynamic enum callback, so the
-# list has to outlive the call.
 _enum_cache = []
 
 
@@ -1072,7 +917,6 @@ def _current_preset(wm):
         return ""
 
 
-# ---------------------------------------------------------------- data
 class WRZ_Monitor(bpy.types.PropertyGroup):
     x: bpy.props.IntProperty()
     y: bpy.props.IntProperty()
@@ -1150,16 +994,12 @@ def _sync():
     return 1.0
 
 
-# ---------------------------------------------------------------- startup
 def _apply_entries(wm, entries, label):
-    """
-    Run set_window_size for every entry flagged `use`. Returns (done, fails).
-    """
     done, fails = 0, 0
     count = min(len(entries), len(wm.window_resizer_slots), len(wm.windows))
     try:
         ids = resolve_windows(bpy.context)
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         _log("%s: cannot identify the windows: %s", label, e)
         return 0, count
 
@@ -1179,7 +1019,7 @@ def _apply_entries(wm, entries, label):
                             slot.height, xid=ids[i], pos_mode=slot.pos_mode,
                             pos_x=slot.pos_x, pos_y=slot.pos_y)
             done += 1
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             fails += 1
             _log("  window %d failed: %s: %s", i + 1, type(e).__name__, e)
     return done, fails
@@ -1189,9 +1029,6 @@ _startup_state = {"scheduled": False, "done": False, "tries": 0}
 
 
 def _x11_window_count():
-    """
-    How many Blender top-levels the window manager has published, or -1.
-    """
     try:
         dpy = _open_display()
     except X11Error:
@@ -1206,12 +1043,6 @@ def _x11_window_count():
 
 
 def _run_startup_layout(force=False):
-    """
-    Apply the layout flagged as startup. Returns a human-readable result.
-
-    Raises nothing. `force` ignores the once-per-session guard so the button in
-    the Options panel can exercise exactly this path on demand.
-    """
     store = _read_store()
     name = store["startup"]
     if not name:
@@ -1224,9 +1055,6 @@ def _run_startup_layout(force=False):
     if wm is None or not len(wm.windows):
         return "Blender has no windows yet"
 
-    # The X11 window manager publishes a window in _NET_CLIENT_LIST some time
-    # after Blender creates it. Acting before that leaves nothing to match
-    # against, so treat a short list as "not ready" rather than as a failure.
     nx = _x11_window_count()
     if nx < len(wm.windows):
         return ("Window manager has published %d of %d window(s)"
@@ -1236,7 +1064,7 @@ def _run_startup_layout(force=False):
         return "Startup layout already applied this session"
     _startup_state["done"] = True
 
-    _sync()                                 # make sure the slots exist
+    _sync()
     filled = _entries_to_slots(wm, entries)
     if len(entries) > len(wm.windows):
         _log("startup layout %r holds %d window(s), Blender has %d - "
@@ -1249,13 +1077,10 @@ def _run_startup_layout(force=False):
 
 
 def _startup_apply():
-    """
-    Timer callback. Retries while the WM is still bringing windows up.
-    """
     _startup_state["tries"] += 1
     try:
         msg = _run_startup_layout()
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         _log("startup layout failed: %s: %s", type(e).__name__, e)
         _startup_state["scheduled"] = False
         return None
@@ -1285,36 +1110,20 @@ def _schedule_startup(delay):
 
 @persistent
 def _on_load_post(_dummy):
-    """
-    Blender fires this for the startup file too, which is the launch we want.
-
-    The once-per-session guard in _run_startup_layout keeps a later File > Open
-    from rearranging the user's windows underneath them.
-    """
     if not bpy.app.background:
-        _schedule_startup(STARTUP_DELAY)
+        _schedule_startup(_startup_delay())
 
 
 def _launching():
-    """
-    True when register() is running as part of Blender's own startup.
-
-    Add-ons are registered before the startup file's windows exist, so an empty
-    window list is a reliable-enough signal that this is a launch rather than
-    someone ticking the checkbox in Preferences mid-session. This only exists
-    as a backstop for the load_post handler: whichever fires first wins, and
-    _schedule_startup makes the second one a no-op.
-    """
     if bpy.app.background:
         return False
     try:
         wm = bpy.context.window_manager
         return wm is None or len(wm.windows) == 0
-    except Exception:  # noqa: BLE001
+    except Exception:
         return True
 
 
-# ---------------------------------------------------------------- operators
 class WRZ_OT_refresh(bpy.types.Operator):
     bl_idname = "wm.window_resizer_refresh"
     bl_label = "Refresh Monitors"
@@ -1349,8 +1158,7 @@ class WRZ_OT_grab(bpy.types.Operator):
 
         try:
             g = probe_window(context, self.index)
-        except Exception as e:  # noqa: BLE001
-            # Fall back to Blender's numbers: size only, no position.
+        except Exception as e:
             win = wm.windows[self.index]
             slot.width = max(win.width, 64)
             slot.height = max(win.height, 64)
@@ -1362,8 +1170,6 @@ class WRZ_OT_grab(bpy.types.Operator):
         slot.width = max(64, min(32767, g["cw"]))
         slot.height = max(64, min(32767, g["ch"]))
         slot.monitor = g["monitor"]
-        # Fill the offset even in Monitor Corner mode, so switching modes
-        # starts from where the window already is instead of from 0,0.
         slot.pos_x = (g["vx"] if slot.pos_mode == 'ABSOLUTE'
                       else g["vx"] - g["mx"])
         slot.pos_y = (g["vy"] if slot.pos_mode == 'ABSOLUTE'
@@ -1391,8 +1197,6 @@ class WRZ_OT_set(bpy.types.Operator):
                    if self.index < 0 else
                    [self.index] if self.index < count else [])
 
-        # Resolve every window up front: Blender cannot update the geometry
-        # this depends on while the operator is running.
         ids = {}
         if targets:
             try:
@@ -1420,7 +1224,7 @@ class WRZ_OT_set(bpy.types.Operator):
             except X11Error as e:
                 problems.append("window %d: %s" % (i + 1, e))
                 continue
-            except Exception as e:  # noqa: BLE001
+            except Exception as e:
                 problems.append("window %d: %s: %s" % (i + 1, type(e).__name__, e))
                 continue
 
@@ -1445,7 +1249,6 @@ class WRZ_OT_set(bpy.types.Operator):
         return {'FINISHED'}
 
 
-# ---------------------------------------------------------------- presets UI ops
 class WRZ_OT_preset_save(bpy.types.Operator):
     bl_idname = "wm.window_resizer_preset_save"
     bl_label = "Save Layout"
@@ -1595,14 +1398,13 @@ class WRZ_OT_startup_now(bpy.types.Operator):
     def execute(self, context):
         try:
             msg = _run_startup_layout(force=True)
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             self.report({'ERROR'}, "%s: %s" % (type(e).__name__, e))
             return {'CANCELLED'}
         self.report({'INFO'} if msg.startswith("Applied") else {'WARNING'}, msg)
         return {'FINISHED'}
 
 
-# ---------------------------------------------------------------- UI
 class WRZ_PT_panel(bpy.types.Panel):
     bl_label = "Window Sizes"
     bl_space_type = 'VIEW_3D'
@@ -1701,6 +1503,10 @@ class WRZ_PT_presets(bpy.types.Panel):
                      text="Apply on Startup", icon='FILE_TICK',
                      depress=bool(name and store["startup"] == name))
 
+        row = layout.row()
+        row.active = bool(store["startup"])
+        row.prop(wm, "window_resizer_startup_delay")
+
         if store["startup"]:
             layout.label(text="On startup: %s" % store["startup"], icon='SOLO_ON')
 
@@ -1742,7 +1548,6 @@ class WRZ_PT_options(bpy.types.Panel):
             layout.label(text="No monitors detected", icon='ERROR')
 
 
-# ---------------------------------------------------------------- register
 classes = (WRZ_Monitor, WRZ_Slot, WRZ_OT_refresh, WRZ_OT_grab, WRZ_OT_set,
            WRZ_OT_preset_save, WRZ_OT_preset_load, WRZ_OT_preset_delete,
            WRZ_OT_preset_startup, WRZ_OT_startup_now,
@@ -1763,6 +1568,13 @@ def register():
     WM.window_resizer_preset = bpy.props.EnumProperty(
         name="Layout", items=_preset_items,
         description="Saved window layout")
+    WM.window_resizer_startup_delay = bpy.props.FloatProperty(
+        name="Startup Delay", min=0.0, max=STARTUP_DELAY_MAX,
+        soft_max=20.0, step=50, precision=1, unit='TIME_ABSOLUTE',
+        get=_get_startup_delay, set=_set_startup_delay,
+        description="Seconds to wait after Blender finishes launching before "
+                    "the startup layout resizes the windows. Saved with the "
+                    "layouts")
     WM.window_resizer_verbose = bpy.props.BoolProperty(
         name="Log to Console", default=True, update=_verbose_update,
         description="Print each step and the geometry it produced")
@@ -1772,10 +1584,8 @@ def register():
     if not bpy.app.background:
         if _on_load_post not in bpy.app.handlers.load_post:
             bpy.app.handlers.load_post.append(_on_load_post)
-        # If registration happens to run after load_post has already fired,
-        # the handler will never see this launch, so arm it here as well.
         if _launching():
-            _schedule_startup(STARTUP_DELAY)
+            _schedule_startup(_startup_delay())
 
 
 def unregister():
@@ -1787,7 +1597,8 @@ def unregister():
     _startup_state["scheduled"] = False
     _enum_cache.clear()
     WM = bpy.types.WindowManager
-    for attr in ("window_resizer_verbose", "window_resizer_preset",
+    for attr in ("window_resizer_startup_delay",
+                 "window_resizer_verbose", "window_resizer_preset",
                  "window_resizer_monitors", "window_resizer_slots"):
         if hasattr(WM, attr):
             delattr(WM, attr)

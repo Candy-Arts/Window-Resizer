@@ -34,7 +34,7 @@ Window Resizer works on **Linux** running an **X11** session (Xorg, or XWayland 
 2. Open Blender
 3. Go to Preferences → Add-ons
 4. Select "Install from Disk..."
-5. Select 'window\_resizer\_1\_0\_0.py' and confirm.
+5. Select 'window\_resizer\_1\_1\_0.py' and confirm.
 6. Close the Preferences menu.
 
 ## Instructions
@@ -63,7 +63,18 @@ To load a preset, click either "Load Fields" or "Load & Set".
 
 To automatically load and set a preset when Blender starts, select a preset and click "Apply on Startup".
 
-**Once Blender has launched and finished loading, it may take a few seconds before it begins to resize windows. Just wait, and don't touch the mouse or anything.**
+Use "Startup Delay" (below the button) to set how many seconds Window Resizer waits after Blender launches before it resizes the windows. The default is 2 seconds; raise it if your system is slow to bring windows up.
+
+### Startup Delay
+The Startup Delay makes the addon wait a few seconds before resizing the window at startup. This gives Blender time to load everything.
+
+A delay of 0 is possible, but you can add a delay if the startup resize fails, if it makes Blender open slower, or if it causes Blender to crash. 
+
+We did not observe any of those issues in our testing, however they can theoretically occur with slow machines, some GPUs or drivers, or very large files.
+
+The startup delay can be configured in the N-Panel, under the Saved Layouts section. **It must be saved to the layout that loads automatically on startup.**
+
+**Remember not to touch the mouse or anything else while windows are being resized!**
 
 ## Risks
 Any user input during the resize/reposition process may interfere and make windows fail to resize or reposition correctly.
